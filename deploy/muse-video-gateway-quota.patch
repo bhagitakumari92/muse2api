@@ -1,0 +1,294 @@
+diff --git a/src/muse2api/accounts/pool.py b/src/muse2api/accounts/pool.py
+index 11b4c29..f5f32ea 100644
+--- a/src/muse2api/accounts/pool.py
++++ b/src/muse2api/accounts/pool.py
+@@ -20,12 +20,20 @@ from contextlib import AbstractAsyncContextManager
+ from functools import wraps
+ from typing import Any, Protocol, TypeVar, cast
+ 
+-from ..errors import NoAccountAvailable, UpstreamAuthError, UpstreamQuotaError, UpstreamTimeout
++from ..errors import (
++    NoAccountAvailable,
++    UpstreamAuthError,
++    UpstreamQuotaError,
++    UpstreamTimeout,
++    UpstreamVideoQuotaError,
++)
+ from .model import Account, AccountStatus
+ from .store import AccountStore
+ 
+ log = logging.getLogger(__name__)
+ 
++_UNSPECIFIED_KIND = object()
++
+ WAKE_BLOCK_KIND = "video"
+ WAKE_BLOCK_SECONDS = 600
+ """How long an account whose VM wake was not confirmed is skipped for video: a video
+@@ -193,6 +201,7 @@ class AccountPool:
+         video_max_concurrency: int | None = None,
+         video_strategy: str = "ordered",
+         cooldown: float = 120.0,
++        video_quota_cooldown: float = 3600.0,
+         acquire_timeout: float = 60.0,
+         video_acquire_timeout: float | None = None,
+     ) -> None:
+@@ -202,6 +211,7 @@ class AccountPool:
+         self.video_max_concurrency = max(1, video_max_concurrency or self.max_concurrency)
+         self.video_strategy = video_strategy
+         self.cooldown = cooldown
++        self.video_quota_cooldown = video_quota_cooldown
+         self.acquire_timeout = acquire_timeout
+         self.video_acquire_timeout = video_acquire_timeout or acquire_timeout
+         self._accounts: dict[str, Account] = {}
+@@ -248,20 +258,25 @@ class AccountPool:
+ 
+     # ---- scheduling ----
+     def _kind_blocked(self, kind: str | None, now: float) -> set[str]:
+-        """Honor quota blocks even when every account is exhausted.
+-
+-        VM wake blocks retain the upstream fallback when all VMs are unconfirmed.
+-        """
++        """Apply VM wake blocks to the accounts eligible for this request kind."""
+         if kind is None:
+             return set()
+-        usable = [a for a in self._accounts.values()
+-                  if a.enabled and a.status != AccountStatus.INVALID]
+-        blocked = {a.id for a in usable if _kind_blocked_until(a, kind) > now}
+-        if len(blocked) == len(usable):
+-            blocked = set()
+-        if kind == "video":
+-            blocked |= {a.id for a in usable if video_quota_blocked_until(a) > now}
+-        return blocked
++        usable = [
++            acc for acc in self._accounts.values()
++            if acc.enabled and acc.status != AccountStatus.INVALID
++            and (kind != "video" or video_quota_blocked_until(acc) <= now)
++        ]
++        blocked = {acc.id for acc in usable if _kind_blocked_until(acc, kind) > now}
++        return set() if len(blocked) == len(usable) else blocked
++
++    def video_quota_retry_at(self) -> float | None:
++        """Earliest video quota expiry when every usable account is video-cooled."""
++        until = min(
++            (video_quota_blocked_until(acc) for acc in self._accounts.values()
++             if acc.enabled and acc.status != AccountStatus.INVALID),
++            default=0.0,
++        )
++        return until if until > time.time() else None
+ 
+     def _candidates(
+         self, exclude: Iterable[str], kind: str | None = None,
+@@ -276,8 +291,11 @@ class AccountPool:
+         for acc in self._accounts.values():
+             if acc.id in excluded or not acc.enabled or acc.status == AccountStatus.INVALID:
+                 continue
+-            if not acc.is_available(now):  # cooling down
+-                back_at = acc.cooldown_until if back_at is None else min(back_at, acc.cooldown_until)
++            available_at = acc.cooldown_until if not acc.is_available(now) else 0.0
++            if kind == "video":
++                available_at = max(available_at, video_quota_blocked_until(acc))
++            if available_at > now:
++                back_at = available_at if back_at is None else min(back_at, available_at)
+                 continue
+             if (self._inflight[acc.id] >= self.max_concurrency
+                     or (kind == "video" and self._video_inflight[acc.id]
+@@ -290,9 +308,13 @@ class AccountPool:
+     def has_alternative(self, exclude: Iterable[str], kind: str | None = None) -> bool:
+         """Whether an enabled, valid account exists outside ``exclude`` (busy or cooling counts)
+         that is not blocked for ``kind``."""
+-        excluded = set(exclude) | self._kind_blocked(kind, time.time())
+-        return any(a.id not in excluded and a.enabled and a.status != AccountStatus.INVALID
+-                   for a in self._accounts.values())
++        now = time.time()
++        excluded = set(exclude) | self._kind_blocked(kind, now)
++        return any(
++            acc.id not in excluded and acc.enabled and acc.status != AccountStatus.INVALID
++            and (kind != "video" or video_quota_blocked_until(acc) <= now)
++            for acc in self._accounts.values()
++        )
+ 
+     def _reserve(self, free: list[Account], hint: str | None, kind: str | None) -> Account:
+         if kind == "video" and self.video_strategy == "ordered":
+@@ -335,6 +357,11 @@ class AccountPool:
+                 free, busy, back_at = self._candidates(exclude, kind)
+                 if free:
+                     return self._reserve(free, hint, kind)
++                if kind == "video" and (retry_at := self.video_quota_retry_at()) is not None:
++                    message = "all usable accounts are cooling down after reaching their video limit"
++                    error = UpstreamVideoQuotaError(message)
++                    error.retry_at = retry_at
++                    raise error
+                 self._fail_fast(deadline, busy=busy, back_at=back_at)
+                 # Wake on release, or when the soonest cooldown ends (nothing notifies that).
+                 wait = self._next_wait(deadline, back_at)
+@@ -344,14 +371,15 @@ class AccountPool:
+                     continue
+ 
+     async def release(self, account: Account, error: BaseException | None = None,
+-                      kind: str | None = None) -> None:
++                      kind: str | object | None = _UNSPECIFIED_KIND) -> None:
+         async with self._cond:
+             self._inflight[account.id] = max(0, self._inflight[account.id] - 1)
+-            # Older callers of acquire(kind="video") omit kind on release.
+-            # The context-manager path always passes it explicitly.
+-            if kind == "video" or (kind is None and self._video_inflight[account.id] > 0):
++            # Only legacy callers that omit kind need inference.
++            is_video = kind == "video" or (
++                kind is _UNSPECIFIED_KIND and self._video_inflight[account.id] > 0)
++            if is_video:
+                 self._video_inflight[account.id] = max(0, self._video_inflight[account.id] - 1)
+-            self._apply_result(account, error, kind)
++            self._apply_result(account, error, "video" if is_video else None)
+             self._cond.notify_all()
+         await self.persist()
+ 
+@@ -369,14 +397,13 @@ class AccountPool:
+             acc.status = AccountStatus.INVALID
+             log.warning("account %s marked invalid: %s", acc.id, error)
+         elif isinstance(error, UpstreamQuotaError):
+-            until = time.time() + max(self.cooldown, 3600)
+-            if kind == "video":
+-                acc.meta["video_quota_blocked_until"] = max(
+-                    video_quota_blocked_until(acc), until)
+-                log.warning("account %s out of video quota until %s", acc.id, until)
++            if kind == "video" or isinstance(error, UpstreamVideoQuotaError):
++                until = max(video_quota_blocked_until(acc), time.time() + self.video_quota_cooldown)
++                acc.meta["video_quota_blocked_until"] = until
++                log.warning("account %s out of video quota until %.0f", acc.id, until)
+             else:
+                 acc.status = AccountStatus.COOLING
+-                acc.cooldown_until = until
++                acc.cooldown_until = time.time() + max(self.cooldown, 3600)
+                 log.warning("account %s out of quota, cooling down", acc.id)
+         elif isinstance(error, UpstreamTimeout):
+             # muse.ai being slow says nothing about the account; cooling it down
+diff --git a/src/muse2api/config.py b/src/muse2api/config.py
+index 7ae550f..afc0504 100644
+--- a/src/muse2api/config.py
++++ b/src/muse2api/config.py
+@@ -90,6 +90,7 @@ class Settings(BaseSettings):
+     video_account_max_concurrency: int = Field(default=6, ge=1, le=12)
+     video_pool_strategy: VideoPoolStrategyName = "ordered"
+     account_cooldown: float = 120.0
++    video_quota_cooldown: float = Field(default=3600.0, gt=0)
+     max_failover: int = 2
+ 
+     # --- background removal (images with background="transparent") ---
+diff --git a/src/muse2api/drivers/browser/driver.py b/src/muse2api/drivers/browser/driver.py
+index 5108cf3..42152dc 100644
+--- a/src/muse2api/drivers/browser/driver.py
++++ b/src/muse2api/drivers/browser/driver.py
+@@ -37,6 +37,7 @@ from ...errors import (
+     UpstreamQuotaError,
+     UpstreamRefused,
+     UpstreamTimeout,
++    UpstreamVideoQuotaError,
+ )
+ from ...upstream import muse
+ from ..base import (
+@@ -1107,6 +1108,14 @@ class BrowserDriver(MuseDriver):
+                  kind, grace, links, probe.get("html", ""))
+         return "refuse", text
+ 
++    @staticmethod
++    def _reported_video_limit(text: str) -> bool:
++        normalized = " ".join(text.casefold().split())
++        return any(phrase in normalized for phrase in (
++            "video limit has been reached",
++            "video limit was reached",
++        ))
++
+     async def _settle_text_only(self, tab: Tab, st: dict[str, Any], kind: str,
+                                 ctx: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+         """Wait out text-only replies; ask once, then probe links or refuse."""
+@@ -1119,6 +1128,9 @@ class BrowserDriver(MuseDriver):
+             ctx["text_done_at"] = time.monotonic()
+         if time.monotonic() - ctx["text_done_at"] < ctx["grace"]:
+             return "continue", None
++        if kind == "video" and self._reported_video_limit(text):
++            message = "Muse reported that the account's video limit has been reached"
++            raise UpstreamVideoQuotaError(message)
+         action, payload = await self._text_only_action(
+             tab, kind, text, ctx["grace"], denied=ctx["denied"], asked=ctx["asked"])
+         if action == "ask":
+diff --git a/src/muse2api/errors.py b/src/muse2api/errors.py
+index dd7908d..f95bd44 100644
+--- a/src/muse2api/errors.py
++++ b/src/muse2api/errors.py
+@@ -77,6 +77,13 @@ class UpstreamQuotaError(UpstreamError):
+     code = "upstream_quota_exhausted"
+ 
+ 
++class UpstreamVideoQuotaError(UpstreamQuotaError):
++    """An account has reached its video generation limit."""
++
++    code = "upstream_video_quota_exhausted"
++    retry_at: float | None = None
++
++
+ class UpstreamTimeout(UpstreamError):
+     status_code = 504
+     code = "upstream_timeout"
+diff --git a/src/muse2api/services/container.py b/src/muse2api/services/container.py
+index d1c4ad2..4a80604 100644
+--- a/src/muse2api/services/container.py
++++ b/src/muse2api/services/container.py
+@@ -40,6 +40,7 @@ class Services:
+             video_max_concurrency=settings.video_account_max_concurrency,
+             video_strategy=settings.video_pool_strategy,
+             cooldown=settings.account_cooldown,
++            video_quota_cooldown=settings.video_quota_cooldown,
+             acquire_timeout=settings.pool_acquire_timeout,
+             video_acquire_timeout=settings.video_queue_timeout,
+         )
+diff --git a/src/muse2api/services/gateway.py b/src/muse2api/services/gateway.py
+index db1eb6b..e715f2e 100644
+--- a/src/muse2api/services/gateway.py
++++ b/src/muse2api/services/gateway.py
+@@ -12,7 +12,12 @@ from typing import Any, TypeVar, cast
+ from ..accounts.model import Account
+ from ..accounts.pool import AccountPool, Lease
+ from ..drivers.base import ChatRequest, ImageRequest, MediaResult, MuseDriver, VideoRequest
+-from ..errors import UpstreamAuthError, UpstreamError, UpstreamQuotaError
++from ..errors import (
++    UpstreamAuthError,
++    UpstreamError,
++    UpstreamQuotaError,
++    UpstreamVideoQuotaError,
++)
+ from .request_log import note_account
+ 
+ log = logging.getLogger(__name__)
+@@ -143,4 +148,9 @@ class Gateway:
+         return await self._run(lambda acc: self.driver.generate_image(acc, req))
+ 
+     async def generate_video(self, req: VideoRequest) -> MediaResult:
+-        return await self._run(lambda acc: self.driver.generate_video(acc, req), kind="video")
++        try:
++            return await self._run(lambda acc: self.driver.generate_video(acc, req), kind="video")
++        except UpstreamVideoQuotaError as exc:
++            if exc.retry_at is None:
++                exc.retry_at = self.pool.video_quota_retry_at()
++            raise
+diff --git a/src/muse2api/services/tasks.py b/src/muse2api/services/tasks.py
+index b513506..bf6b8cf 100644
+--- a/src/muse2api/services/tasks.py
++++ b/src/muse2api/services/tasks.py
+@@ -14,7 +14,7 @@ from typing import Any
+ 
+ from pydantic import BaseModel, Field
+ 
+-from ..errors import Muse2APIError
++from ..errors import Muse2APIError, UpstreamVideoQuotaError
+ 
+ log = logging.getLogger(__name__)
+ 
+@@ -109,6 +109,8 @@ class TaskManager:
+         except Muse2APIError as exc:
+             task.status = TaskStatus.FAILED
+             task.error = {"message": exc.message, "code": exc.code}
++            if isinstance(exc, UpstreamVideoQuotaError) and exc.retry_at is not None:
++                task.error["retry_at"] = exc.retry_at
+         except Exception as exc:
+             log.exception("task %s crashed", task.id)
+             task.status = TaskStatus.FAILED
