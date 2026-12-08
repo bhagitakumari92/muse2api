@@ -12,7 +12,7 @@ from typing import Any, TypeVar, cast
 from ..accounts.model import Account
 from ..accounts.pool import AccountPool, Lease
 from ..drivers.base import ChatRequest, ImageRequest, MediaResult, MuseDriver, VideoRequest
-from ..errors import UpstreamError
+from ..errors import UpstreamError, UpstreamVideoQuotaError
 from .request_log import note_account
 
 log = logging.getLogger(__name__)
@@ -136,4 +136,8 @@ class Gateway:
         return await self._run(lambda acc: self.driver.generate_image(acc, req))
 
     async def generate_video(self, req: VideoRequest) -> MediaResult:
-        return await self._run(lambda acc: self.driver.generate_video(acc, req), kind="video")
+        try:
+            return await self._run(lambda acc: self.driver.generate_video(acc, req), kind="video")
+        except UpstreamVideoQuotaError as exc:
+            exc.retry_at = self.pool.video_quota_retry_at()
+            raise

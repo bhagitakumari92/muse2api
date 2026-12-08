@@ -77,6 +77,13 @@ class UpstreamQuotaError(UpstreamError):
     code = "upstream_quota_exhausted"
 
 
+class UpstreamVideoQuotaError(UpstreamQuotaError):
+    """An account has reached its video generation limit."""
+
+    code = "upstream_video_quota_exhausted"
+    retry_at: float | None = None
+
+
 class UpstreamTimeout(UpstreamError):
     status_code = 504
     code = "upstream_timeout"

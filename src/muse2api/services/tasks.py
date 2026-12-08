@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from ..errors import Muse2APIError
+from ..errors import Muse2APIError, UpstreamVideoQuotaError
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +109,8 @@ class TaskManager:
         except Muse2APIError as exc:
             task.status = TaskStatus.FAILED
             task.error = {"message": exc.message, "code": exc.code}
+            if isinstance(exc, UpstreamVideoQuotaError) and exc.retry_at is not None:
+                task.error["retry_at"] = exc.retry_at
         except Exception as exc:
             log.exception("task %s crashed", task.id)
             task.status = TaskStatus.FAILED

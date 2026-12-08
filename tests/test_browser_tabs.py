@@ -203,6 +203,21 @@ async def test_still_text_only_after_asking_is_refused(driver, fast, monkeypatch
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("limit_reply", [
+    "The generation stopped because your video limit has been reached.",
+    "The generation didn't go through because the video limit was reached.",
+])
+async def test_video_limit_in_completed_reply(driver, fast, limit_reply):
+    from muse2api.errors import UpstreamVideoQuotaError
+
+    tab = _media_tab([{**DONE, "lastText": limit_reply}])
+    with pytest.raises(UpstreamVideoQuotaError):
+        await driver._wait_media(
+            tab, {"agentCount": 0, "attachments": []}, "video", 30,
+            on_progress=None, cancel=None,
+        )
+
+
 async def test_timeout_is_soft_while_still_generating(driver, fast):
     busy = {"agentCount": 0, "lastText": "", "generating": True, "attachments": []}
     tab = _media_tab([busy])

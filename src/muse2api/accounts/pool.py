@@ -20,7 +20,13 @@ from contextlib import AbstractAsyncContextManager
 from functools import wraps
 from typing import Any, Protocol, TypeVar, cast
 
-from ..errors import NoAccountAvailable, UpstreamAuthError, UpstreamQuotaError, UpstreamTimeout
+from ..errors import (
+    NoAccountAvailable,
+    UpstreamAuthError,
+    UpstreamQuotaError,
+    UpstreamTimeout,
+    UpstreamVideoQuotaError,
+)
 from .model import Account, AccountStatus
 from .store import AccountStore
 
@@ -186,12 +192,14 @@ class AccountPool:
         strategy: str = "lru",
         max_concurrency: int = 1,
         cooldown: float = 120.0,
+        video_quota_cooldown: float = 3600.0,
         acquire_timeout: float = 60.0,
     ) -> None:
         self.store = store
         self.strategy: Strategy = STRATEGIES[strategy]()
         self.max_concurrency = max(1, max_concurrency)
         self.cooldown = cooldown
+        self.video_quota_cooldown = video_quota_cooldown
         self.acquire_timeout = acquire_timeout
         self._accounts: dict[str, Account] = {}
         self._inflight: dict[str, int] = defaultdict(int)
@@ -241,8 +249,11 @@ class AccountPool:
         altogether, so then everyone gets tried again."""
         if kind is None:
             return set()
-        usable = [a for a in self._accounts.values()
-                  if a.enabled and a.status != AccountStatus.INVALID]
+        usable = [
+            acc for acc in self._accounts.values()
+            if acc.enabled and acc.status != AccountStatus.INVALID
+            and (kind != "video" or acc.video_quota_cooldown_until <= now)
+        ]
         blocked = {a.id for a in usable if _kind_blocked_until(a, kind) > now}
         return set() if len(blocked) == len(usable) else blocked
 
@@ -259,8 +270,11 @@ class AccountPool:
         for acc in self._accounts.values():
             if acc.id in excluded or not acc.enabled or acc.status == AccountStatus.INVALID:
                 continue
-            if not acc.is_available(now):  # cooling down
-                back_at = acc.cooldown_until if back_at is None else min(back_at, acc.cooldown_until)
+            available_at = acc.cooldown_until if not acc.is_available(now) else 0.0
+            if kind == "video":
+                available_at = max(available_at, acc.video_quota_cooldown_until)
+            if available_at > now:
+                back_at = available_at if back_at is None else min(back_at, available_at)
                 continue
             if self._inflight[acc.id] >= self.max_concurrency:
                 busy = True
@@ -271,9 +285,22 @@ class AccountPool:
     def has_alternative(self, exclude: Iterable[str], kind: str | None = None) -> bool:
         """Whether an enabled, valid account exists outside ``exclude`` (busy or cooling counts)
         that is not blocked for ``kind``."""
-        excluded = set(exclude) | self._kind_blocked(kind, time.time())
-        return any(a.id not in excluded and a.enabled and a.status != AccountStatus.INVALID
-                   for a in self._accounts.values())
+        now = time.time()
+        excluded = set(exclude) | self._kind_blocked(kind, now)
+        return any(
+            acc.id not in excluded and acc.enabled and acc.status != AccountStatus.INVALID
+            and (kind != "video" or acc.video_quota_cooldown_until <= now)
+            for acc in self._accounts.values()
+        )
+
+    def video_quota_retry_at(self) -> float | None:
+        """Earliest quota expiry when every enabled, valid account is video-cooled."""
+        until = min(
+            (acc.video_quota_cooldown_until for acc in self._accounts.values()
+             if acc.enabled and acc.status != AccountStatus.INVALID),
+            default=0.0,
+        )
+        return until if until > time.time() else None
 
     def _reserve(self, free: list[Account], hint: str | None) -> Account:
         acc = self.strategy.choose(free, hint)
@@ -310,7 +337,16 @@ class AccountPool:
                 free, busy, back_at = self._candidates(exclude, kind)
                 if free:
                     return self._reserve(free, hint)
-                self._fail_fast(deadline, busy=busy, back_at=back_at)
+                try:
+                    self._fail_fast(deadline, busy=busy, back_at=back_at)
+                except NoAccountAvailable:
+                    retry_at = self.video_quota_retry_at() if kind == "video" else None
+                    if retry_at is None:
+                        raise
+                    message = "all usable accounts are cooling down after reaching their video limit"
+                    error = UpstreamVideoQuotaError(message)
+                    error.retry_at = retry_at
+                    raise error from None
                 # Wake on release, or when the soonest cooldown ends (nothing notifies that).
                 wait = self._next_wait(deadline, back_at)
                 try:
@@ -337,6 +373,10 @@ class AccountPool:
         if isinstance(error, UpstreamAuthError):
             acc.status = AccountStatus.INVALID
             log.warning("account %s marked invalid: %s", acc.id, error)
+        elif isinstance(error, UpstreamVideoQuotaError):
+            acc.video_quota_cooldown_until = time.time() + self.video_quota_cooldown
+            log.warning("account %s video limit reached; video cooldown until %.0f",
+                        acc.id, acc.video_quota_cooldown_until)
         elif isinstance(error, UpstreamQuotaError):
             acc.status = AccountStatus.COOLING
             acc.cooldown_until = time.time() + max(self.cooldown, 3600)

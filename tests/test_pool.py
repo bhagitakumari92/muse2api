@@ -7,9 +7,14 @@ from pathlib import Path
 import pytest
 
 from muse2api.accounts import Account, AccountPool, AccountStatus, JsonAccountStore
-from muse2api.drivers.base import ChatRequest
+from muse2api.drivers.base import ChatRequest, VideoRequest
 from muse2api.drivers.mock import MockDriver
-from muse2api.errors import NoAccountAvailable, UpstreamAuthError, UpstreamError
+from muse2api.errors import (
+    NoAccountAvailable,
+    UpstreamAuthError,
+    UpstreamError,
+    UpstreamVideoQuotaError,
+)
 from muse2api.services.gateway import Gateway
 
 
@@ -131,3 +136,50 @@ async def test_other_upstream_errors_still_cool_down(tmp_path: Path):
         async with pool.lease():
             raise UpstreamError("browser error")
     assert pool.get("a0").status == AccountStatus.COOLING  # type: ignore[attr-defined]
+
+
+async def test_video_failover_cools_only_video_and_persists(tmp_path: Path):
+    pool = await _pool(tmp_path, video_quota_cooldown=1800)
+    driver = _FlakyDriver(set())
+    gateway = Gateway(pool, driver)
+    attempts = []
+
+    async def video(account, req):
+        attempts.append(account.id)
+        if account.id == "a0":
+            raise UpstreamVideoQuotaError("video limit reached")
+        return await MockDriver.generate_video(driver, account, req)
+
+    driver.generate_video = video
+    request = VideoRequest(prompt="waves", model="muse-video")
+    await gateway.generate_video(request)
+    await gateway.generate_video(request)
+    assert attempts == ["a0", "a1", "a1"]
+
+    reloaded = AccountPool(JsonAccountStore(tmp_path / "acc.json"))
+    await reloaded.load()
+    account = reloaded.get("a0")
+    assert account is not None and account.video_quota_cooldown_until > time.time()
+    assert (await reloaded.acquire(exclude={"a1"})).id == "a0"
+
+
+async def test_video_quota_cooldown_applies_to_parallel_waiters(tmp_path: Path):
+    pool = await _pool(tmp_path, max_concurrency=1)
+    first = await pool.acquire(kind="video")
+    second = await pool.acquire(kind="video")
+    assert first.id != second.id
+
+    waiting = asyncio.create_task(pool.acquire(kind="video"))
+    try:
+        await asyncio.sleep(0)
+        await pool.release(first, UpstreamVideoQuotaError())
+        assert not waiting.done()
+        await pool.release(second, UpstreamVideoQuotaError())
+        with pytest.raises(UpstreamVideoQuotaError) as raised:
+            await waiting
+        assert raised.value.retry_at == first.video_quota_cooldown_until
+
+        first.video_quota_cooldown_until = time.time() - 1
+        assert (await pool.acquire(kind="video")).id == first.id
+    finally:
+        waiting.cancel()

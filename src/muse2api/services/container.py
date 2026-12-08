@@ -38,6 +38,7 @@ class Services:
             strategy=settings.pool_strategy,
             max_concurrency=settings.account_max_concurrency,
             cooldown=settings.account_cooldown,
+            video_quota_cooldown=settings.video_quota_cooldown,
             acquire_timeout=settings.pool_acquire_timeout,
         )
         requests = RequestLog(settings.requests_db)

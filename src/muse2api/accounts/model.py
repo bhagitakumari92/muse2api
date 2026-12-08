@@ -34,6 +34,7 @@ class Account(BaseModel):
     created_at: float = Field(default_factory=_now)
     last_used_at: float = 0.0
     cooldown_until: float = 0.0
+    video_quota_cooldown_until: float = 0.0
     last_error: str | None = None
     success_count: int = 0
     fail_count: int = 0

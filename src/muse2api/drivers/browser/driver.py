@@ -37,6 +37,7 @@ from ...errors import (
     UpstreamQuotaError,
     UpstreamRefused,
     UpstreamTimeout,
+    UpstreamVideoQuotaError,
 )
 from ...upstream import muse
 from ..base import (
@@ -1107,6 +1108,14 @@ class BrowserDriver(MuseDriver):
                  kind, grace, links, probe.get("html", ""))
         return "refuse", text
 
+    @staticmethod
+    def _reported_video_limit(text: str) -> bool:
+        normalized = " ".join(text.casefold().split())
+        return any(phrase in normalized for phrase in (
+            "video limit has been reached",
+            "video limit was reached",
+        ))
+
     async def _settle_text_only(self, tab: Tab, st: dict[str, Any], kind: str,
                                 ctx: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         """Wait out text-only replies; ask once, then probe links or refuse."""
@@ -1119,6 +1128,9 @@ class BrowserDriver(MuseDriver):
             ctx["text_done_at"] = time.monotonic()
         if time.monotonic() - ctx["text_done_at"] < ctx["grace"]:
             return "continue", None
+        if kind == "video" and self._reported_video_limit(text):
+            message = "Muse reported that the account's video limit has been reached"
+            raise UpstreamVideoQuotaError(message)
         action, payload = await self._text_only_action(
             tab, kind, text, ctx["grace"], denied=ctx["denied"], asked=ctx["asked"])
         if action == "ask":

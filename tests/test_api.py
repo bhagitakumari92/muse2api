@@ -9,6 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from muse2api.config import Settings
+from muse2api.drivers.mock import MockDriver
+from muse2api.errors import UpstreamVideoQuotaError
 
 
 def test_health(client: TestClient):
@@ -206,6 +208,32 @@ def test_video_task(client: TestClient, auth: dict[str, str]):
         time.sleep(0.02)
     assert task["status"] == "succeeded", task  # type: ignore[possibly-unbound]
     assert task["result"]["url"].endswith(".mp4")  # type: ignore[possibly-unbound]
+
+
+def test_video_task_reports_quota_retry_time(client, auth, admin, monkeypatch):
+    async def reached_limit(self, account, req):
+        raise UpstreamVideoQuotaError("video limit reached")
+
+    monkeypatch.setattr(MockDriver, "generate_video", reached_limit)
+    account = client.post(
+        "/admin/accounts", headers=admin, json={"label": "example", "cookies": {"session": "test"}},
+    )
+    assert account.status_code == 200
+
+    for _ in range(2):
+        task_id = client.post("/v1/videos", headers=auth, json={"prompt": "wave"}).json()["id"]
+        for _ in range(50):
+            task = client.get(f"/v1/videos/{task_id}", headers=auth).json()
+            if task["status"] == "failed":
+                break
+            time.sleep(0.02)
+        assert task["status"] == "failed"
+        assert task["error"]["code"] == "upstream_video_quota_exhausted"
+        assert task["error"]["retry_at"] > time.time()
+
+    listed = client.get("/admin/accounts", headers=admin).json()["data"][0]
+    assert listed["fail_count"] == 1
+    assert listed["video_quota_cooldown_until"] == task["error"]["retry_at"]
 
 
 def _capture_chat_requests(client: TestClient, monkeypatch: pytest.MonkeyPatch):

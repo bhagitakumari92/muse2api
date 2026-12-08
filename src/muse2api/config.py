@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     pool_acquire_timeout: float = 60.0
     account_max_concurrency: int = 4
     account_cooldown: float = 120.0
+    video_quota_cooldown: float = Field(default=3600.0, gt=0)
     max_failover: int = 2
 
     # --- background removal (images with background="transparent") ---

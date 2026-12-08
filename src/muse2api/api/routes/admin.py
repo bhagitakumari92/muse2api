@@ -179,6 +179,7 @@ async def reset_account(account_id: str, svc: Annotated[Services, Depends(get_se
     acc.status, acc.cooldown_until, acc.last_error = AccountStatus.ACTIVE, 0.0, None
     acc.meta.pop("kind_blocked_until", None)  # e.g. video after an unconfirmed VM wake
     acc.meta.pop("wake_blocked_until", None)
+    acc.video_quota_cooldown_until = 0.0
     await svc.pool.upsert(acc)
     return {"account": acc.public()}
 
